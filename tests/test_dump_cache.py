@@ -218,3 +218,62 @@ def test_vacuum_rejects_other_actions(
     other: list[str],
 ) -> None:
     assert _run_main(dump_cache, monkeypatch, str(db), "--vacuum", *other) == 2
+
+
+# --------------------------------------------------------------------------- #
+# --relabel-api-files: "api" で記録した file の行を "file" に直す (text の行は残す)
+# --------------------------------------------------------------------------- #
+def test_supported_extensions_match_project(dump_cache: ModuleType) -> None:
+    """スクリプトが写している拡張子の一覧が、プロジェクトの一覧と一致する。"""
+    from src.constants import SUPPORTED_DOCUMENT_EXTENSIONS
+
+    assert dump_cache._SUPPORTED_EXTENSIONS == SUPPORTED_DOCUMENT_EXTENSIONS
+
+
+@pytest.fixture
+def api_db(tmp_path: Path) -> Path:
+    """2026-11-19〜11-30 の API が "api" で記録した行を模した cache.db。"""
+    path = tmp_path / "cache.db"
+    cache = NerCache(str(path))
+    rows = [
+        # file の part。文書名はファイル名、本文はファイルの中身。
+        ("api", "仕様書.md", ["# 機能A\n\n担当は佐藤。"]),
+        ("api", "見積.PDF", ["1 ページ目。", "2 ページ目。"]),
+        # text の part。文書名は本文の先頭 (空白をつぶして 40 文字)。
+        ("api", "次の資料を要約して。", ["次の資料を\n要約して。"]),
+        # text の part で、本文がファイル名そのもの。名前が拡張子で終わるが file ではない。
+        ("api", "document.md", ["document.md"]),
+        # 画面から取り込んだ行は対象外。
+        ("file", "memo.txt", ["メモ。"]),
+    ]
+    for kind, name, chunks in rows:
+        cache.record_document(content_hash(chunks), kind, name, chunks)
+    return path
+
+
+def _kinds(db: Path) -> dict[str, str]:
+    return {d.source_name: d.source_kind for d in NerCache(str(db)).list_documents()}
+
+
+def test_relabel_dry_run_writes_nothing(dump_cache: ModuleType, api_db: Path) -> None:
+    before = _kinds(api_db)
+    with _ro(api_db) as conn:
+        report = dump_cache.relabel_api_files(conn, execute=False)
+    assert "file として送られた文書 2 件" in report
+    assert _kinds(api_db) == before
+
+
+def test_relabel_only_file_rows(dump_cache: ModuleType, api_db: Path) -> None:
+    for _ in range(2):  # 2 回目は対象が無い (冪等)
+        conn = sqlite3.connect(api_db)
+        try:
+            dump_cache.relabel_api_files(conn, execute=True)
+        finally:
+            conn.close()
+    assert _kinds(api_db) == {
+        "仕様書.md": "file",
+        "見積.PDF": "file",
+        "次の資料を要約して。": "api",
+        "document.md": "api",  # 本文がファイル名そのものの text は直さない
+        "memo.txt": "file",
+    }

@@ -46,6 +46,11 @@
     uv run python scripts/dump_cache.py --delete-orphans
     uv run python scripts/dump_cache.py --delete-orphans --yes
 
+    # 2026-12-01 より前に種別 "api" で記録した、/mask に file で送られた文書を "file" に直す
+    # （まず確認表示、次に --yes で実行）。text の part の行は "api" のまま残る。
+    uv run python scripts/dump_cache.py --relabel-api-files
+    uv run python scripts/dump_cache.py --relabel-api-files --yes
+
     # ファイルを縮める（VACUUM）。行を消しただけではファイルは小さくならないので、
     # 画面や API でキャッシュを消した後に実行する。孤児の削除と一緒なら --delete-orphans --yes --vacuum。
     # 書き込みを排他ロックするので API を止めてから実行する。一時的に同じくらいの空きディスクが要る。
@@ -72,12 +77,22 @@ from pathlib import Path
 _TABLES = ("documents", "ner", "llm_detection", "mask_draft")
 
 # 復元した文書の種別と、文書名に使う本文の先頭の文字数。
-# 孤児は /mask で処理されたものなので、種別は API が /mask の入力を記録するときと同じ "api"
-# （src/api/service.py の MASK_SOURCE_KIND）。文書名は本文の先頭にする。
-# 2026-11-26 以降の API は text の part を記録しないが、それより前に /mask の text を
-# 記録したときの文書名もこの形 (本文の先頭 40 文字) だった。
+# 孤児は 2026-11-19 より前に /mask で処理されたもの (ほとんどが text の part) なので、
+# 2026-11-19〜11-30 の API が /mask の入力を記録したときと同じ "api" にする。
+# 文書名は本文の先頭にする。その期間に /mask の text を記録したときの文書名もこの形
+# (本文の先頭 40 文字) だった。
 _RESTORE_SOURCE_KIND = "api"
 _RESTORE_NAME_HEAD = 40
+
+# --relabel-api-files で使う。2026-12-01 から、/mask に file で送った文書は種別 "file" で
+# 記録する。それより前に "api" で記録した file の行を "file" に直す。
+_API_KIND = "api"
+_FILE_KIND = "file"
+# 対応する拡張子 (src/constants.py の SUPPORTED_DOCUMENT_EXTENSIONS と同じ。
+# このスクリプトはプロジェクトを import しないので写している。一致はテストで確かめる)。
+_SUPPORTED_EXTENSIONS = frozenset(
+    {".txt", ".md", ".pdf", ".xlsx", ".xlsm", ".xls", ".pptx", ".docx", ".html", ".xml"}
+)
 
 
 def _content_hash(chunks: list[str]) -> str:
@@ -494,6 +509,78 @@ def delete_orphans(conn: sqlite3.Connection, execute: bool) -> str:
     return "\n".join(out) + "\n"
 
 
+def _is_api_file_row(name: str, chunks_json: str | None) -> bool:
+    """種別 "api" の行が、/mask に file で送られた文書か (text の part ではないか)。
+
+    2026-11-19〜11-26 の API は /mask の text の part も種別 "api" で記録していた。
+    その文書名は本文の先頭 40 文字 (空白をつぶし、超えたら "…") で、file の part の文書名は
+    ファイル名だった。そこで次の両方を満たす行を file の行とみなす。
+      - 文書名が、対応する拡張子で終わる (ファイル名の形)。
+      - 文書名が、本文の先頭から作った名前と一致しない。
+        text の本文がファイル名そのもの (例: "仕様書.md") だと、名前が拡張子で終わる。
+        それを file と取り違えないため。
+
+    引数:
+      name: documents.source_name。
+      chunks_json: documents.chunks_json (チャンクの JSON 配列)。
+    戻り値:
+      file の行なら True。
+    """
+    if Path(name).suffix.lower() not in _SUPPORTED_EXTENSIONS:
+        return False
+    text = "".join(json.loads(chunks_json)) if chunks_json else ""
+    return name != _preview(text, _RESTORE_NAME_HEAD)
+
+
+def relabel_api_files(conn: sqlite3.Connection, execute: bool) -> str:
+    """種別 "api" のうち、/mask に file で送られた文書の行を種別 "file" に直す。
+
+    2026-12-01 から、/mask に file で送った文書は種別 "file" で記録する (POST /documents の
+    ファイル取込と同じ)。それより前に "api" で記録した行を、同じ種別にそろえるために使う。
+    見分け方は _is_api_file_row を参照。text の part の行は "api" のまま残る
+    (不要なら画面から消す目印になる)。
+
+    引数:
+      conn: cache.db の接続。execute=True のときは書き込みで開いたもの。
+      execute: False なら書き換えずに対象を並べるだけ (既定)。True なら書き換える (--yes)。
+    戻り値:
+      表示用の文字列 (書き換える行・残す行の一覧)。
+    """
+    rows = conn.execute(
+        "SELECT content_hash, source_name, chunks_json FROM documents "
+        "WHERE source_kind = ? ORDER BY created_at",
+        (_API_KIND,),
+    ).fetchall()
+    files = [(h, name) for h, name, cj in rows if _is_api_file_row(name, cj)]
+    others = [(h, name) for h, name, cj in rows if not _is_api_file_row(name, cj)]
+
+    out = [
+        f'種別 "api" の行 {len(rows)} 件のうち、file として送られた文書 {len(files)} 件:'
+    ]
+    out += [f"  {h[:12]}  {name}" for h, name in files]
+    out.append("")
+    out.append(
+        f'"api" のまま残す行 {len(others)} 件 (text の part と、11-19 より前の孤児から復元した行):'
+    )
+    out += [f"  {h[:12]}  {name}" for h, name in others]
+
+    if not execute:
+        out.append("")
+        out.append(
+            'これは確認表示です。実際に "file" に直すには --yes を付けてください。'
+        )
+        return "\n".join(out) + "\n"
+
+    with conn:  # まとめて 1 トランザクション
+        conn.executemany(
+            "UPDATE documents SET source_kind = ? WHERE content_hash = ? AND source_kind = ?",
+            [(_FILE_KIND, h, _API_KIND) for h, _ in files],
+        )
+    out.append("")
+    out.append(f'{len(files)} 件を種別 "file" に直しました。')
+    return "\n".join(out) + "\n"
+
+
 def _mb(n: int) -> str:
     return f"{n / 1024 / 1024:,.1f} MB"
 
@@ -577,9 +664,16 @@ def main() -> int:
         "既定は確認表示のみで、実際に消すには --yes も付ける",
     )
     parser.add_argument(
+        "--relabel-api-files",
+        action="store_true",
+        help='種別 "api" の行のうち、/mask に file で送られた文書を種別 "file" に直す'
+        "（2026-12-01 より前に記録した行。text の part の行は直さない）。"
+        "既定は確認表示のみで、実際に直すには --yes も付ける",
+    )
+    parser.add_argument(
         "--yes",
         action="store_true",
-        help="--restore-orphans / --delete-orphans を実際に実行する"
+        help="--restore-orphans / --delete-orphans / --relabel-api-files を実際に実行する"
         "（確認プロンプトは出さない）",
     )
     parser.add_argument(
@@ -602,14 +696,15 @@ def main() -> int:
         print(f"cache.db が見つかりません: {db}", file=sys.stderr)
         return 1
 
-    if args.restore_orphans and args.delete_orphans:
+    if sum((args.restore_orphans, args.delete_orphans, args.relabel_api_files)) > 1:
         print(
-            "--restore-orphans と --delete-orphans は同時に指定できません",
+            "--restore-orphans・--delete-orphans・--relabel-api-files は"
+            "どれか 1 つだけ指定してください",
             file=sys.stderr,
         )
         return 2
 
-    if args.vacuum and (args.restore_orphans or args.show):
+    if args.vacuum and (args.restore_orphans or args.relabel_api_files or args.show):
         print(
             "--vacuum は単独か --delete-orphans と一緒に指定してください",
             file=sys.stderr,
@@ -618,7 +713,9 @@ def main() -> int:
 
     # 登録・削除・VACUUM するときだけ書き込みで開く（それ以外は読み取り専用＝API 稼働中でも安全）。
     # --delete-orphans を --yes 無しで付けたとき (確認表示だけ) は VACUUM もしない。
-    acting = (args.restore_orphans or args.delete_orphans) and args.yes
+    acting = (
+        args.restore_orphans or args.delete_orphans or args.relabel_api_files
+    ) and args.yes
     vacuum_only = args.vacuum and not args.delete_orphans
     writing = acting or vacuum_only
     conn = (
@@ -631,6 +728,8 @@ def main() -> int:
             text = vacuum(conn, db)
         elif args.restore_orphans:
             text = restore_orphans(conn, execute=args.yes)
+        elif args.relabel_api_files:
+            text = relabel_api_files(conn, execute=args.yes)
         elif args.delete_orphans:
             text = delete_orphans(conn, execute=args.yes)
             if acting:
