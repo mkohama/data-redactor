@@ -245,8 +245,8 @@ def test_mask_file_parts_are_cached_per_part(client: TestClient) -> None:
 
     docs = client.get("/documents").json()
     assert sorted((d["source_kind"], d["source_name"]) for d in docs) == [
-        ("api", "docA.txt"),
-        ("api", "docB.txt"),
+        ("file", "docA.txt"),
+        ("file", "docB.txt"),
     ]
     # 一覧の hash と NER キャッシュの鍵が一致している (一覧で NER 済みと表示される)。
     assert all(d["ner_models"] == ["ja_ginza"] for d in docs)
@@ -644,17 +644,20 @@ def test_mask_records_file_part_with_filename(client: TestClient) -> None:
         data={"manifest": manifest},
         files={"f": ("memo.txt", "SONYの比較メモ。".encode(), "text/plain")},
     )
-    docs = [d for d in client.get("/documents").json() if d["source_kind"] == "api"]
-    assert [d["source_name"] for d in docs] == ["memo.txt"]
+    docs = client.get("/documents").json()
+    assert [(d["source_kind"], d["source_name"]) for d in docs] == [
+        ("file", "memo.txt")
+    ]
 
 
 def test_mask_keeps_meta_of_ingested_document(client: TestClient) -> None:
-    """取込済みと同じファイルを /mask しても、取込時の種別・名前は "api" で上書きされない。"""
+    """取込済みと同じ中身のファイルを /mask しても、取込時の種別・名前は上書きされない。
+
+    テキストで取り込んだ文書と同じ中身の .txt は同じ content_hash になる (中身をそのまま読むため)。
+    """
     body = "SONYの話。".encode()
     h = client.post(
-        "/documents",
-        data={"source_name": "memo"},
-        files={"file": ("memo.txt", body, "text/plain")},
+        "/documents", json={"text": body.decode(), "source_name": "memo"}
     ).json()["content_hash"]
     manifest = (
         '{"parts": [{"id": "f", "file": {"filename": "memo.txt"}}], "detection": "ner"}'
@@ -666,7 +669,7 @@ def test_mask_keeps_meta_of_ingested_document(client: TestClient) -> None:
     )
     docs = client.get("/documents").json()
     assert [(d["content_hash"], d["source_kind"], d["source_name"]) for d in docs] == [
-        (h, "file", "memo")
+        (h, "text", "memo")
     ]
 
 

@@ -304,8 +304,10 @@ def _wire_mapping(bundle: BundleMaskResult, part_ids: list[str]) -> list[Mapping
     ]
 
 
-# /mask に file で送られた文書の種別。一覧で画面からの取込 (text / file) と見分けるために使う。
-MASK_SOURCE_KIND = "api"
+# /mask に file で送られた文書の種別。POST /documents のファイル取込と同じ "file" にする
+# (種別は入力の形 text / file を表し、どの経路で来たかは問わない)。
+# 2026-11-19〜11-30 は "api" で記録していた。その行はそのまま残している。
+MASK_SOURCE_KIND = "file"
 
 
 def _uses_cache(part: Part) -> bool:
@@ -334,8 +336,8 @@ def _record_mask_part(
       - text の part (キャッシュしないので、一覧に出す意味がない。_uses_cache を参照)。
       - content_hash で参照した part (取込済みなので、すでに記録がある)。
       - 本文が空白だけの part (取込でも 422 にする入力なので、一覧に出す意味がない)。
-      - 同じ内容の文書がすでに記録済みの場合。画面から取り込んだ文書の種別・名前を
-        "api" で上書きしないため。
+      - 同じ内容の文書がすでに記録済みの場合。取り込んだときの種別・名前を
+        上書きしないため。
 
     文書名はファイル名にする。
     """
